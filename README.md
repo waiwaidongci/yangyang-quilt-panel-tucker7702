@@ -20,7 +20,7 @@ curl --fail http://127.0.0.1:18324/api/workflow
 |---|---|
 | analyst | 导入观测、提交计算、浏览并下载已发布产物 |
 | reviewer | 审核门槛、记录最终结论、读取审计、下载已发布产物 |
-| reader | 查看观测、运行摘要和已发布产物 |
+| reader | 查看观测、运行摘要和已发布产物；只读复测单 |
 
 ## 按班次交接
 
@@ -53,6 +53,20 @@ curl --fail http://127.0.0.1:18324/api/auth/login \
 
 样本为五件罩共 180 格。核对留出件与训练件在三轴基底拟合中的隔离，对人造秩一张量可复原，目标组件数过低时会提高留出误差。检查删格、重复格以及零容量。
 
+## 获批因子复测
+
+评审通过后，分析员用 `POST /api/runs/{id}/retest` 建立复测单，请求体为 `total_clamps`（0–500，即本单剩余夹次）与 `coupon_reference_c`（标准片参考温度）。复测只沿用该获批结果冻结的 Tucker 因子和原重建 `reconstructed_c`，不再拟合；同一运行至多一张复测单，重复提交同样参数返回同一张单。
+
+1. `POST /api/retest/{id}/zeroing` 记一次归零，建立校准单 `sheet_id`（`bias_c` 与 `tolerance_c` 给出零偏上下界），此后开夹都绑定当前校准单。同次归零的读数共用这一零偏区间。
+2. `POST /api/retest/{id}/clamps` 开夹，目标为某个复查罩格或 `{"kind":"standard_coupon"}`。开夹即扣减夹次，即使回执晚到也照扣；回执按开夹时的校准单结算，迟到回执因此仍约束当时的零偏，之后的重算从下一夹生效。
+3. `POST /api/retest/{id}/receipts` 交回读数。同一 `clamp_id` 重试相同读数不重复记账（台账只记一次）；重试读数不同即视为证据矛盾并停派。标准片回执按 0.02°C 的参考片公差把该校准单零偏收窄，开夹时可另行给出该片的 `reference_c`。
+4. `GET /api/retest/{id}` 回读整张单：各格判定（`pending`/`measuring`/`cleared`/`confirmed`/`uncertain`）及其判定范围 `decision_range_c`、估温范围、校准单界、夹次台账。
+5. `GET /api/retest/{id}/next-clamp` 给出下一夹建议：在剩余夹次内挑“最坏读数下能定案最多格”的目标；标准片只在能收窄零偏并定案已测格时优先，否则取最坏重建偏差的待测罩格，并在重复安排同件前先覆盖其他罩件。
+
+判定口径为 `读数 - 零偏 - 重建` 的区间：整段越过 ±0.42°C 复测线记 `confirmed`，整段落在复测线内记 `cleared`，跨线则先留疑为 `uncertain`，不提前定案。归零与开夹按入账先后（`sequence`）排序；已开夹在开夹时绑定校准单，之后换零偏不追溯。任一回执或归零与既有证据相悖（例如标准片界落在校准单之外、同一夹次出现两个读数）即停派：`status` 转为 `stopped`，原因写进 `stop_reason`，回读接口继续可用。剩余夹次用尽而仍有罩格未测时为 `exhausted`；全部罩格都有最终判定（含留疑）时为 `completed`。
+
+
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -70,8 +84,8 @@ curl --fail http://127.0.0.1:18324/api/auth/login \
 
 ## 源码
 
-- `backend/src/domain/` 定义观测、算法、复核门槛和样本。
-- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询。
+- `backend/src/domain/` 定义观测、算法、复核门槛、样本和复测状态机（`retest.py`）。
+- `backend/src/routes/`、`schemas/`、`services/`、`models/` 分别处理 HTTP、数据结构、业务和查询；复测台账存于 `retest_campaigns`、`retest_events`。
 - `backend/src/worker.py` 执行后台任务。PostgreSQL 保存队列和领取租约，Redis 加速唤醒并执行请求配额。
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
